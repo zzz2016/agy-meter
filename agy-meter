@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real directory even when invoked via symlink (~/.local/bin/agy-meter)
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+APP_PATH="${HOME}/Applications/AgyMeter.app"
+LAUNCH_LABEL="${AGY_METER_LAUNCH_LABEL:-local.agy-meter.menu}"
+
+usage() {
+  cat <<EOF
+agy-meter 0.3.0 — Live & historical token throughput monitor for AGY + Codex
+
+Usage:
+  agy-meter live [args...]       Show currently active AGY/Codex conversations
+  agy-meter daily [args...]      Show daily Gemini token consumption (local TZ, strict model filter)
+  agy-meter quota-fit [args...]  Reverse-estimate 100% subscription quota & check for silent nerfs
+  agy-meter stats [args...]      Show historical AGY App+CLI throughput breakdown
+  agy-meter codex [args...]      Show full-corpus local Codex throughput + TTFT/Decode decomposition
+  agy-meter bench [args...]      Run calibrated AGY stream-json true-decode benchmark
+  agy-meter sync [flags]         Refresh official AGY 5h/7d quota via local CLI PTY
+  agy-meter open                 Launch or restart ~/Applications/AgyMeter.app
+  agy-meter doctor               Offline self-check of bundle, symlink, paths, and runtime
+  agy-meter --version            Show version
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  live)
+    exec python3 "${SCRIPT_DIR}/active_monitor.py" "$@"
+    ;;
+  daily)
+    exec python3 "${SCRIPT_DIR}/gemini_daily.py" "$@"
+    ;;
+  quota-fit)
+    exec python3 "${SCRIPT_DIR}/quota_audit.py" "$@"
+    ;;
+  stats)
+    exec python3 "${SCRIPT_DIR}/transcript_stats.py" "$@"
+    ;;
+  codex)
+    exec python3 "${SCRIPT_DIR}/codex_stats.py" "$@"
+    ;;
+  bench)
+    exec python3 "${SCRIPT_DIR}/benchmark.py" "$@"
+    ;;
+  sync)
+    exec python3 "${SCRIPT_DIR}/sync_quota.py" "$@"
+    ;;
+  open)
+    uid="$(id -u)"
+    plist="${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
+    if [ -f "$plist" ]; then
+      launchctl bootstrap "gui/${uid}" "$plist" 2>/dev/null || true
+      launchctl kickstart -k "gui/${uid}/${LAUNCH_LABEL}"
+    else
+      pkill -f "AgyMeter.app/Contents/MacOS/AgyMeter" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -f "AgyMeter.app/Contents/MacOS/AgyMeter" >/dev/null 2>&1 || break
+        sleep 0.1
+      done
+      open "$APP_PATH"
+    fi
+    ;;
+  doctor)
+    uid="$(id -u)"
+    plist="${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
+    echo "source_dir: ${SCRIPT_DIR}"
+    echo "app_bundle: ${APP_PATH}"
+    command -v swiftc >/dev/null 2>&1 && echo "swiftc: OK" || echo "swiftc: MISSING (install via xcode-select --install)"
+    test -x "${APP_PATH}/Contents/MacOS/AgyMeter" && echo "app_binary: OK" || { echo "app_binary: MISSING"; exit 1; }
+    test -f "${APP_PATH}/Contents/Resources/active_monitor.py" && echo "bundled_monitor: OK" || { echo "bundled_monitor: MISSING"; exit 1; }
+    test -f "${APP_PATH}/Contents/Resources/sync_quota.py" && echo "bundled_sync: OK" || { echo "bundled_sync: MISSING"; exit 1; }
+    python3 "${APP_PATH}/Contents/Resources/active_monitor.py" --json --window-min 10 >/dev/null && echo "monitor_json: OK" || { echo "monitor_json: FAIL"; exit 1; }
+    /usr/bin/python3 "${APP_PATH}/Contents/Resources/active_monitor.py" --json --window-min 10 >/dev/null && echo "stock_py39_compat: OK" || { echo "stock_py39_compat: FAIL"; exit 1; }
+    if [ -f "$plist" ]; then
+      plutil -lint "$plist" >/dev/null && echo "launchagent_plist: OK" || { echo "launchagent_plist: INVALID"; exit 1; }
+      launchctl print "gui/${uid}/${LAUNCH_LABEL}" >/dev/null 2>&1 && echo "launchagent_loaded: OK" || echo "launchagent_loaded: NOT_LOADED"
+    else
+      echo "launchagent_plist: MISSING"
+    fi
+    pid="$(pgrep -f "${APP_PATH}/Contents/MacOS/AgyMeter" | head -n 1 || true)"
+    echo "running_pid: ${pid:-not_running}"
+    ;;
+  --version|-v|version)
+    echo "agy-meter 0.3.0"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "Unknown subcommand: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
